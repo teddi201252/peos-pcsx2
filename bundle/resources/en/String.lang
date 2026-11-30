@@ -1,0 +1,15 @@
+# PCSX2 on PeOS (English)
+# key=text, see peos/lang.h for the format.
+
+app.name=PCSX2
+app.description=The PlayStation 2 emulator
+
+nobios.title=The PlayStation 2 BIOS is missing
+nobios.1=PCSX2 needs the BIOS of a PlayStation 2 you own: PeOS does not include it and does not download it.
+nobios.2=Copy the BIOS file to a USB stick or to the folder below, then choose it in the BIOS settings: they open when you close this message.
+nobios.3=The BIOS folder: {}
+
+nogpu.title=No OpenGL
+nogpu.1=PCSX2 draws with the graphics card: on this computer OpenGL did not open (the reason is in the log).
+
+noconfig.title=PCSX2 cannot find its files (the reason is in the log)

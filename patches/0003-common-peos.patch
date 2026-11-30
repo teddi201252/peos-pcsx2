@@ -1,0 +1,229 @@
+diff --git a/common/FileSystem.cpp b/common/FileSystem.cpp
+index 24eddeb..ca05cec 100644
+--- a/common/FileSystem.cpp
++++ b/common/FileSystem.cpp
+@@ -2636,6 +2636,15 @@ std::string FileSystem::GetProgramPath()
+ 
+ 	buffer[cb] = '\0';
+ 	return buffer;
++#elif defined(__peos__)
++	// PeOS has no /proc: the program's path is the one it was started with
++	// (argv[0], kept by libpeos-compat), made absolute.
++	const char* argv0 = ::program_invocation_name; // <errno.h>
++	if (!argv0 || !argv0[0])
++		return {};
++	if (argv0[0] == '/')
++		return argv0;
++	return Path::Combine(GetWorkingDirectory(), argv0);
+ #else
+ 	return {};
+ #endif
+diff --git a/common/HTTPDownloaderPeOS.cpp b/common/HTTPDownloaderPeOS.cpp
+new file mode 100644
+index 0000000..05194ed
+--- /dev/null
++++ b/common/HTTPDownloaderPeOS.cpp
+@@ -0,0 +1,15 @@
++// SPDX-FileCopyrightText: 2002-2026 PCSX2 Dev Team
++// SPDX-License-Identifier: GPL-3.0+
++
++// PeOS: no libcurl. HTTPDownloader::Create() fails, as it does on Linux
++// when curl cannot start: achievements cannot log in and the cover
++// downloader says so; everything else works.
++
++#include "common/HTTPDownloader.h"
++#include "common/Console.h"
++
++std::unique_ptr<HTTPDownloader> HTTPDownloader::Create(std::string user_agent)
++{
++	Console.Warning("HTTPDownloader: no HTTP on PeOS yet");
++	return {};
++}
+diff --git a/common/Linux/LnxHostSys.cpp b/common/Linux/LnxHostSys.cpp
+index 523e6ea..5650ec4 100644
+--- a/common/Linux/LnxHostSys.cpp
++++ b/common/Linux/LnxHostSys.cpp
+@@ -15,13 +15,13 @@
+ #include <mutex>
+ #include <sys/mman.h>
+ #include <unistd.h>
+-#ifndef __APPLE__
++#if !defined(__APPLE__) && !defined(__peos__)
+ #include <ucontext.h>
+ #endif
+ 
+ #include "fmt/format.h"
+ 
+-#if defined(__FreeBSD__)
++#if defined(__FreeBSD__) || defined(__peos__)
+ #include "cpuinfo.h"
+ #endif
+ 
+@@ -98,7 +98,7 @@ size_t HostSys::GetRuntimePageSize()
+ 
+ size_t HostSys::GetRuntimeCacheLineSize()
+ {
+-#if defined(__FreeBSD__)
++#if defined(__FreeBSD__) || defined(__peos__)
+ 	if (!cpuinfo_initialize())
+ 		return 0;
+ 
+@@ -263,6 +263,8 @@ namespace PageFaultHandler
+ 
+ #endif // ARCH_ARM64
+ 
++#ifndef __peos__
++
+ namespace PageFaultHandler
+ {
+ 	static void SignalHandler(int sig, siginfo_t* info, void* ctx);
+@@ -317,11 +319,20 @@ void PageFaultHandler::SignalHandler(int sig, siginfo_t* info, void* ctx)
+ 	CrashHandler::CrashSignalHandler(sig, info, ctx);
+ }
+ 
++#endif // __peos__
++
+ bool PageFaultHandler::Install(Error* error)
+ {
+ 	std::unique_lock lock(s_exception_handler_mutex);
+ 	pxAssertRel(!s_installed, "Page fault handler has already been installed.");
+ 
++#ifdef __peos__
++	// PeOS does not pass page faults to programs yet (docs/pcsx2-port-plan.md,
++	// question 9): fastmem is off and the code protection is the "manual"
++	// one, so nothing should fault; a fault ends the program.
++	s_installed = true;
++	return true;
++#else
+ 	struct sigaction sa;
+ 
+ 	sigemptyset(&sa.sa_mask);
+@@ -345,6 +356,7 @@ bool PageFaultHandler::Install(Error* error)
+ 
+ 	s_installed = true;
+ 	return true;
++#endif
+ }
+ 
+ bool PageFaultHandler::InstallSecondaryThread() { return true; }
+diff --git a/common/Linux/LnxThreads.cpp b/common/Linux/LnxThreads.cpp
+index 11c70da..f82ba7d 100644
+--- a/common/Linux/LnxThreads.cpp
++++ b/common/Linux/LnxThreads.cpp
+@@ -22,6 +22,9 @@
+ #include <sys/syscall.h>
+ #define gettid() syscall(SYS_gettid)
+ #endif
++#elif defined(__peos__)
++// PeOS: the pthreads of libpeos-compat (no affinity, names kept nowhere)
++#include <sched.h>
+ #else
+ #include <pthread_np.h>
+ #endif
+@@ -342,6 +345,8 @@ void Threading::SetNameOfCurrentThread(const char* name)
+ 	// Extract of manpage: "The name can be up to 16 bytes long, and should be
+ 	//						null-terminated if it contains fewer bytes."
+ 	prctl(PR_SET_NAME, name, 0, 0, 0);
++#elif defined(__peos__)
++	pthread_setname_np(pthread_self(), name);
+ #elif defined(__unix__)
+ 	pthread_set_name_np(pthread_self(), name);
+ #endif
+diff --git a/common/PeOS/PeOSMisc.cpp b/common/PeOS/PeOSMisc.cpp
+new file mode 100644
+index 0000000..6621132
+--- /dev/null
++++ b/common/PeOS/PeOSMisc.cpp
+@@ -0,0 +1,92 @@
++// SPDX-FileCopyrightText: 2002-2026 PCSX2 Dev Team
++// SPDX-License-Identifier: GPL-3.0+
++
++// PeOS: what common/Linux/LnxMisc.cpp does on Linux, with PeOS's calls (no
++// /proc, no D-Bus, no X11). The memory comes from peos_sysinfo (no
++// capability needed); the screensaver, the mouse position and the sound
++// effects are the desktop's (the host, phase 4), not here.
++
++#include "common/Pcsx2Types.h"
++#include "common/Console.h"
++#include "common/HostSys.h"
++#include "common/Threading.h"
++
++#include <peos/peos.h>
++
++#include <ctime>
++#include <functional>
++#include <string>
++#include <unistd.h>
++
++static bool ReadSysinfo(peos_sysinfo_t* si)
++{
++	*si = {};
++	// a kernel older than the memory fields leaves them 0
++	return peos_sysinfo(si) >= 0;
++}
++
++// Returns 0 on failure (not supported by the operating system).
++u64 GetPhysicalMemory()
++{
++	peos_sysinfo_t si;
++	return ReadSysinfo(&si) ? si.ram_total : 0;
++}
++
++u64 GetAvailablePhysicalMemory()
++{
++	peos_sysinfo_t si;
++	return ReadSysinfo(&si) ? si.ram_free : 0;
++}
++
++u64 GetTickFrequency()
++{
++	return 1000000000; // nanoseconds, as on Linux
++}
++
++u64 GetCPUTicks()
++{
++	struct timespec ts;
++	clock_gettime(CLOCK_MONOTONIC, &ts);
++	return (static_cast<u64>(ts.tv_sec) * 1000000000ULL) + ts.tv_nsec;
++}
++
++std::string GetOSVersionString()
++{
++	return "PeOS";
++}
++
++bool Common::InhibitScreensaver(bool inhibit)
++{
++	return false;
++}
++
++void Common::SetMousePosition(int x, int y)
++{
++}
++
++bool Common::AttachMousePositionCb(std::function<void(int, int)> cb)
++{
++	return false;
++}
++
++void Common::DetachMousePositionCb()
++{
++}
++
++bool Common::PlaySoundAsync(const char* path)
++{
++	return false;
++}
++
++void Threading::Sleep(int ms)
++{
++	usleep(1000 * ms);
++}
++
++void Threading::SleepUntil(u64 ticks)
++{
++	struct timespec ts;
++	ts.tv_sec = static_cast<time_t>(ticks / 1000000000ULL);
++	ts.tv_nsec = static_cast<long>(ticks % 1000000000ULL);
++	clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, nullptr);
++}

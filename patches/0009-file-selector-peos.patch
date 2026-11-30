@@ -1,0 +1,51 @@
+--- a/common/FileSystem.cpp
++++ b/common/FileSystem.cpp
+@@ -823,6 +823,20 @@
+ 			ptr += len + 1u;
+ 		}
+ 	}
++#elif defined(__peos__)
++	// PeOS: an app sees only the places its app.ini gives (the root is not
++	// one of them: listed, it was empty and the file selector a dead end).
++	// The USB sticks and disks there are, /games, PCSX2's own folder.
++	for (int n = 1; n <= 8; n++)
++	{
++		std::string media = fmt::format("/media{}", n);
++		if (DirectoryExists(media.c_str()))
++			results.push_back(std::move(media));
++	}
++	if (DirectoryExists("/games"))
++		results.push_back("/games");
++	if (DirectoryExists("/starlight/config/pcsx2"))
++		results.push_back("/starlight/config/pcsx2");
+ #else
+ 	const char* home_path = std::getenv("HOME");
+ 	if (home_path)
+--- a/pcsx2/ImGui/ImGuiFullscreen.cpp
++++ b/pcsx2/ImGui/ImGuiFullscreen.cpp
+@@ -2309,7 +2309,12 @@
+ 		{
+ 			parent_path = s_file_selector_current_directory.substr(0, sep_pos);
+ 
+-#ifndef _WIN32
++#if defined(__peos__)
++			// PeOS: above a stick (or any top folder) the list of the places
++			// the app may see (GetRootDirectoryList), not "/"
++			if (parent_path.find('/', 1) == std::string::npos)
++				parent_path.clear();
++#elif !defined(_WIN32)
+ 			// Special case for going to root list on Linux.
+ 			if (parent_path.empty() && s_file_selector_current_directory.size() > 1)
+ 				parent_path = "/";
+@@ -2367,7 +2372,11 @@
+ 	FileSelectorFilters filters, std::string initial_directory)
+ {
+ 	if (initial_directory.empty() || !FileSystem::DirectoryExists(initial_directory.c_str()))
++#ifdef __peos__
++		initial_directory.clear(); // the places the app may see (the working directory is "/")
++#else
+ 		initial_directory = FileSystem::GetWorkingDirectory();
++#endif
+ 
+ 	if (Host::ShouldPreferHostFileSelector())
+ 	{

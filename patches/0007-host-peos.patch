@@ -1,0 +1,413 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index b0c3945..55f733c 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -63,6 +63,11 @@ if(ENABLE_TESTS)
+ 	add_subdirectory(tests/ctest)
+ endif()
+ 
++# PeOS: the host (Big Picture in a Starlight window), userland/ports/pcsx2/host
++if(PEOS)
++	add_subdirectory(pcsx2-peos)
++endif()
++
+ # gsrunner
+ if(ENABLE_GSRUNNER)
+ 	add_subdirectory(pcsx2-gsrunner)
+diff --git a/common/FileSystem.cpp b/common/FileSystem.cpp
+index ca05cec..0c20f2e 100644
+--- a/common/FileSystem.cpp
++++ b/common/FileSystem.cpp
+@@ -1285,9 +1285,29 @@ static std::span<const u8> MapBinaryFileForRead(int fd)
+ 	if (0 != fstat(fd, &s) || s.st_size == 0)
+ 		return {};
+ 	size_t size = static_cast<size_t>(s.st_size);
++#ifdef __peos__
++	// PeOS maps no files: the file read into memory of its own, then made
++	// read-only (UnmapFile's munmap gives it back)
++	void* ptr = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++	if (ptr == MAP_FAILED)
++		return {};
++	size_t done = 0;
++	while (done < size)
++	{
++		const ssize_t n = pread(fd, static_cast<u8*>(ptr) + done, size - done, static_cast<off_t>(done));
++		if (n <= 0)
++		{
++			munmap(ptr, size);
++			return {};
++		}
++		done += static_cast<size_t>(n);
++	}
++	mprotect(ptr, size, PROT_READ);
++#else
+ 	void* ptr = mmap(nullptr, size, PROT_READ, MAP_FILE | MAP_SHARED, fd, 0);
+ 	if (ptr == MAP_FAILED)
+ 		return {};
++#endif
+ 	return {static_cast<const u8*>(ptr), size};
+ }
+ #endif
+diff --git a/common/WindowInfo.h b/common/WindowInfo.h
+index 4ccad5a..c0841de 100644
+--- a/common/WindowInfo.h
++++ b/common/WindowInfo.h
+@@ -15,7 +15,8 @@ struct WindowInfo
+ 		Win32,
+ 		X11,
+ 		Wayland,
+-		MacOS
++		MacOS,
++		PeOS, // a Starlight window: window_handle is a PeOSWindow (GLContextPeOS.h)
+ 	};
+ 
+ 	/// The type of the surface. Surfaceless indicates it will not be displayed on screen at all.
+diff --git a/pcsx2/CMakeLists.txt b/pcsx2/CMakeLists.txt
+index faa2838..f2d532a 100644
+--- a/pcsx2/CMakeLists.txt
++++ b/pcsx2/CMakeLists.txt
+@@ -614,6 +614,12 @@ if(USE_OPENGL)
+ 		list(APPEND pcsx2GSHeaders GS/Renderers/OpenGL/GLContextWGL.h)
+ 		target_link_libraries(PCSX2_FLAGS INTERFACE opengl32.lib WinPixEventRuntime::WinPixEventRuntime)
+ 	else()
++		if(PEOS)
++			# A Starlight window, OpenGL from Mesa (peos_gl)
++			list(APPEND pcsx2GSSources GS/Renderers/OpenGL/GLContextPeOS.cpp)
++			list(APPEND pcsx2GSHeaders GS/Renderers/OpenGL/GLContextPeOS.h)
++		endif()
++
+ 		if(X11_API OR WAYLAND_API)
+ 			list(APPEND pcsx2GSSources GS/Renderers/OpenGL/GLContextEGL.cpp)
+ 			list(APPEND pcsx2GSHeaders GS/Renderers/OpenGL/GLContextEGL.h)
+diff --git a/pcsx2/GS/Renderers/OpenGL/GLContext.cpp b/pcsx2/GS/Renderers/OpenGL/GLContext.cpp
+index 1d68df1..d5f837e 100644
+--- a/pcsx2/GS/Renderers/OpenGL/GLContext.cpp
++++ b/pcsx2/GS/Renderers/OpenGL/GLContext.cpp
+@@ -5,6 +5,8 @@
+ 
+ #if defined(_WIN32)
+ #include "GS/Renderers/OpenGL/GLContextWGL.h"
++#elif defined(__peos__)
++#include "GS/Renderers/OpenGL/GLContextPeOS.h"
+ #else // Linux
+ #ifdef X11_API
+ #include "GS/Renderers/OpenGL/GLContextEGLX11.h"
+@@ -44,6 +46,9 @@ std::unique_ptr<GLContext> GLContext::Create(const WindowInfo& wi, Error* error)
+ 	Error local_error;
+ #if defined(_WIN32)
+ 	context = GLContextWGL::Create(wi, vlist, error);
++#elif defined(__peos__)
++	if (wi.type == WindowInfo::Type::PeOS)
++		context = GLContextPeOS::Create(wi, vlist, error);
+ #else // Linux
+ #if defined(X11_API)
+ 	if (wi.type == WindowInfo::Type::X11)
+diff --git a/pcsx2/GS/Renderers/OpenGL/GLContextPeOS.cpp b/pcsx2/GS/Renderers/OpenGL/GLContextPeOS.cpp
+new file mode 100644
+index 0000000..29b9530
+--- /dev/null
++++ b/pcsx2/GS/Renderers/OpenGL/GLContextPeOS.cpp
+@@ -0,0 +1,159 @@
++// SPDX-FileCopyrightText: 2026 PeOS
++// SPDX-License-Identifier: GPL-3.0+
++
++#include "GS/Renderers/OpenGL/GLContextPeOS.h"
++
++#include "common/Console.h"
++#include "common/Error.h"
++
++#include "fmt/format.h"
++
++#include <algorithm>
++#include <string>
++
++#include <peos_gl.h>
++
++// Mesa only where OpenGL is wanted: weak, so the unit tests (which link the
++// core but draw nothing) need no Mesa. The app links -Wl,-u,peos_gl_create
++// -lGL-peos -ldrm -lz.
++#pragma weak peos_gl_create
++#pragma weak peos_gl_make_current
++#pragma weak peos_gl_resize
++#pragma weak peos_gl_destroy
++#pragma weak peos_gl_get_proc_address
++#pragma weak peos_gl_error
++
++static thread_local GLContextPeOS* s_current_context;
++
++GLContextPeOS::GLContextPeOS(const WindowInfo& wi)
++	: GLContext(wi)
++{
++}
++
++GLContextPeOS::~GLContextPeOS()
++{
++	if (!m_ctx)
++		return;
++	if (s_current_context == this)
++	{
++		peos_gl_make_current(nullptr);
++		s_current_context = nullptr;
++	}
++	peos_gl_destroy(m_ctx);
++}
++
++std::unique_ptr<GLContext> GLContextPeOS::Create(const WindowInfo& wi, std::span<const Version> versions_to_try, Error* error)
++{
++	if (!peos_gl_create)
++	{
++		Error::SetStringView(error, "OpenGL: this program was linked without Mesa (peos_gl)");
++		return nullptr;
++	}
++	if (!wi.window_handle)
++	{
++		Error::SetStringView(error, "OpenGL: no Starlight window");
++		return nullptr;
++	}
++
++	std::unique_ptr<GLContextPeOS> context = std::make_unique<GLContextPeOS>(wi);
++	const int width = static_cast<int>(std::max<u32>(wi.surface_width, 1));
++	const int height = static_cast<int>(std::max<u32>(wi.surface_height, 1));
++	std::string tried;
++	for (const Version& v : versions_to_try)
++	{
++		context->m_ctx = peos_gl_create(width, height, v.major_version, v.minor_version, PEOS_GL_CORE);
++		if (context->m_ctx)
++		{
++			context->m_version = v;
++			break;
++		}
++		tried += fmt::format(" {}.{}: {};", v.major_version, v.minor_version, peos_gl_error());
++	}
++	if (!context->m_ctx)
++	{
++		Error::SetStringFmt(error, "OpenGL: no core context ({})", tried);
++		return nullptr;
++	}
++	if (!context->MakeCurrent())
++	{
++		Error::SetStringFmt(error, "OpenGL: the context does not become current ({})", peos_gl_error());
++		return nullptr;
++	}
++
++	Console.WriteLnFmt("GLContextPeOS: OpenGL {}.{} core, {}x{}", context->m_version.major_version,
++		context->m_version.minor_version, width, height);
++	return context;
++}
++
++void* GLContextPeOS::GetProcAddress(const char* name)
++{
++	return peos_gl_get_proc_address(name);
++}
++
++bool GLContextPeOS::ChangeSurface(const WindowInfo& new_wi)
++{
++	m_wi = new_wi;
++	ResizeSurface();
++	return true;
++}
++
++void GLContextPeOS::ResizeSurface(u32 new_surface_width, u32 new_surface_height)
++{
++	if ((new_surface_width == 0 || new_surface_height == 0) && Window())
++		Window()->get_size(Window(), &new_surface_width, &new_surface_height);
++	if (new_surface_width == 0 || new_surface_height == 0)
++		return;
++	if (new_surface_width == m_wi.surface_width && new_surface_height == m_wi.surface_height)
++		return;
++	if (peos_gl_resize(m_ctx, static_cast<int>(new_surface_width), static_cast<int>(new_surface_height)) != 0)
++	{
++		Console.ErrorFmt("GLContextPeOS: resize to {}x{}: {}", new_surface_width, new_surface_height, peos_gl_error());
++		return;
++	}
++	m_wi.surface_width = new_surface_width;
++	m_wi.surface_height = new_surface_height;
++}
++
++bool GLContextPeOS::SwapBuffers()
++{
++	PeOSWindow* window = Window();
++	return window && window->present(window, m_ctx, m_wi.surface_width, m_wi.surface_height);
++}
++
++bool GLContextPeOS::IsCurrent()
++{
++	return s_current_context == this;
++}
++
++bool GLContextPeOS::MakeCurrent()
++{
++	if (peos_gl_make_current(m_ctx) != 0)
++		return false;
++	s_current_context = this;
++	return true;
++}
++
++bool GLContextPeOS::DoneCurrent()
++{
++	peos_gl_make_current(nullptr);
++	s_current_context = nullptr;
++	return true;
++}
++
++bool GLContextPeOS::SupportsNegativeSwapInterval() const
++{
++	return false;
++}
++
++bool GLContextPeOS::SetSwapInterval(s32 interval)
++{
++	// The swap does not wait for the screen: PCSX2's frame limiter paces the
++	// game, GSThrottlePresentation the menus.
++	return true;
++}
++
++std::unique_ptr<GLContext> GLContextPeOS::CreateSharedContext(const WindowInfo& wi, Error* error)
++{
++	Error::SetStringView(error, "OpenGL: shared contexts are not available on PeOS");
++	return nullptr;
++}
+diff --git a/pcsx2/GS/Renderers/OpenGL/GLContextPeOS.h b/pcsx2/GS/Renderers/OpenGL/GLContextPeOS.h
+new file mode 100644
+index 0000000..201ce09
+--- /dev/null
++++ b/pcsx2/GS/Renderers/OpenGL/GLContextPeOS.h
+@@ -0,0 +1,52 @@
++// SPDX-FileCopyrightText: 2026 PeOS
++// SPDX-License-Identifier: GPL-3.0+
++
++// OpenGL in a Starlight window on PeOS (docs/pcsx2-port-plan.md, phase 4):
++// Mesa's peos_gl gives a context with its own framebuffer; a swap copies
++// the finished frame into the window's pixels, which the host owns
++// (userland/ports/pcsx2/host). The host's window comes in
++// WindowInfo::window_handle as a PeOSWindow.
++
++#pragma once
++
++#include "GS/Renderers/OpenGL/GLContext.h"
++
++#include <span>
++
++struct peos_gl_context;
++
++/// The host's Starlight window, as the GS thread sees it.
++struct PeOSWindow
++{
++	/// Copies the frame just drawn in `gl` (width x height) into the window's
++	/// pixels and shows it (peos_gl_swap, under the host's lock: Starlight's
++	/// pixels can be replaced by another thread). false on error.
++	bool (*present)(PeOSWindow* window, peos_gl_context* gl, u32 width, u32 height);
++	/// The window's body now, in pixels.
++	void (*get_size)(PeOSWindow* window, u32* width, u32* height);
++};
++
++class GLContextPeOS final : public GLContext
++{
++public:
++	GLContextPeOS(const WindowInfo& wi);
++	~GLContextPeOS() override;
++
++	static std::unique_ptr<GLContext> Create(const WindowInfo& wi, std::span<const Version> versions_to_try, Error* error);
++
++	void* GetProcAddress(const char* name) override;
++	bool ChangeSurface(const WindowInfo& new_wi) override;
++	void ResizeSurface(u32 new_surface_width = 0, u32 new_surface_height = 0) override;
++	bool SwapBuffers() override;
++	bool IsCurrent() override;
++	bool MakeCurrent() override;
++	bool DoneCurrent() override;
++	bool SupportsNegativeSwapInterval() const override;
++	bool SetSwapInterval(s32 interval) override;
++	std::unique_ptr<GLContext> CreateSharedContext(const WindowInfo& wi, Error* error) override;
++
++private:
++	PeOSWindow* Window() const { return static_cast<PeOSWindow*>(m_wi.window_handle); }
++
++	peos_gl_context* m_ctx = nullptr;
++};
+diff --git a/pcsx2/MTGS.cpp b/pcsx2/MTGS.cpp
+index 98b453c..a7803f9 100644
+--- a/pcsx2/MTGS.cpp
++++ b/pcsx2/MTGS.cpp
+@@ -12,6 +12,7 @@
+ #include "common/FPControl.h"
+ #include "common/ScopedGuard.h"
+ #include "common/StringUtil.h"
++#include "common/Timer.h"
+ #include "common/WrappedMemCopy.h"
+ 
+ #include <list>
+@@ -98,6 +99,11 @@ namespace MTGS
+ 	static std::atomic_bool s_open_flag{false};
+ 	static std::atomic_bool s_shutdown_flag{false};
+ 	static std::atomic_bool s_run_idle_flag{false};
++
++#ifdef __peos__
++	// Until when the idle GS thread presents (Common::Timer), KeepPresentingIdle.
++	static std::atomic<u64> s_idle_present_until{0};
++#endif
+ 	static Threading::UserspaceSemaphore s_open_or_close_done;
+ } // namespace MTGS
+ 
+@@ -324,7 +330,12 @@ void MTGS::MainLoop()
+ 
+ 	while (true)
+ 	{
+-		if (s_run_idle_flag.load(std::memory_order_acquire) && VMManager::GetState() != VMState::Running && GSHasDisplayWindow())
++		if (s_run_idle_flag.load(std::memory_order_acquire) && VMManager::GetState() != VMState::Running && GSHasDisplayWindow()
++#ifdef __peos__
++			// nothing changed for a while: no frames, sleep (no work while idle)
++			&& Common::Timer::GetCurrentValue() < s_idle_present_until.load(std::memory_order_acquire)
++#endif
++		)
+ 		{
+ 			if (!s_sem_event.CheckForWork())
+ 			{
+@@ -1042,6 +1053,17 @@ void MTGS::PresentCurrentFrame()
+ 	});
+ }
+ 
++void MTGS::KeepPresentingIdle(u32 ms)
++{
++#ifdef __peos__
++	const u64 until = Common::Timer::GetCurrentValue() + static_cast<u64>(Common::Timer::ConvertMillisecondsToValue(ms));
++	u64 current = s_idle_present_until.load(std::memory_order_relaxed);
++	while (current < until && !s_idle_present_until.compare_exchange_weak(current, until, std::memory_order_release))
++		;
++	s_sem_event.NotifyOfWork();
++#endif
++}
++
+ void MTGS::SetRunIdle(bool enabled)
+ {
+ 	// NOTE: Should only be called on the GS thread.
+diff --git a/pcsx2/MTGS.h b/pcsx2/MTGS.h
+index 19c125a..5eb80a6 100644
+--- a/pcsx2/MTGS.h
++++ b/pcsx2/MTGS.h
+@@ -79,6 +79,11 @@ namespace MTGS
+ 		u32* width, u32* height, std::vector<u32>* pixels);
+ 	void SetRunIdle(bool enabled);
+ 
++	// PeOS: with the VM not running (Big Picture), the GS thread presents
++	// only for `ms` after something happened (an input, a resize), then
++	// sleeps until the next. Elsewhere it presents all the time.
++	void KeepPresentingIdle(u32 ms);
++
+ 	// Size of the ringbuffer as a power of 2 -- size is a multiple of simd128s.
+ 	// (actual size is 1<<m_RingBufferSizeFactor simd vectors [128-bit values])
+ 	// A value of 19 is a 8meg ring buffer.  18 would be 4 megs, and 20 would be 16 megs.
+diff --git a/pcsx2/Pcsx2Config.cpp b/pcsx2/Pcsx2Config.cpp
+index 6dba18b..2f7a023 100644
+--- a/pcsx2/Pcsx2Config.cpp
++++ b/pcsx2/Pcsx2Config.cpp
+@@ -2241,6 +2241,9 @@ bool EmuFolders::SetDataDirectory(Error* error)
+ 					DataRoot = Path::RealPath(Path::Combine(config_dir, "PCSX2"));
+ 				}
+ 			}
++#elif defined(__peos__)
++			// PeOS: an app's settings and saves live in Starlight's config folder
++			DataRoot = "/starlight/config/pcsx2";
+ #elif defined(__APPLE__)
+ 			static constexpr char MAC_DATA_DIR[] = "Library/Application Support/PCSX2";
+ 			const char* home_dir = getenv("HOME");

@@ -1,0 +1,142 @@
+diff --git a/cmake/BuildParameters.cmake b/cmake/BuildParameters.cmake
+index 80c4469..8ceb797 100644
+--- a/cmake/BuildParameters.cmake
++++ b/cmake/BuildParameters.cmake
+@@ -26,7 +26,7 @@ option(USE_VULKAN "Enable Vulkan GS renderer" ON)
+ #-------------------------------------------------------------------------------
+ # Path and lib option
+ #-------------------------------------------------------------------------------
+-if(UNIX AND NOT APPLE)
++if(UNIX AND NOT APPLE AND NOT PEOS)
+ 	option(ENABLE_SETCAP "Enable networking capability for DEV9" OFF)
+ 	option(X11_API "Enable X11 support" ON)
+ 	option(WAYLAND_API "Enable Wayland support" ON)
+@@ -159,6 +159,12 @@ endif()
+ if(MSVC)
+ 	# Disable Exceptions
+ 	string(REPLACE "/EHsc" "" CMAKE_CXX_FLAGS ${CMAKE_CXX_FLAGS})
++elseif(PEOS)
++	# PeOS's GCC has no -pthread: the pthreads are libpeos-compat's, always linked
++	add_compile_options(-pipe -fvisibility=hidden)
++	add_compile_options(
++		"$<$<COMPILE_LANGUAGE:CXX>:-fno-exceptions>"
++	)
+ else()
+ 	add_compile_options(-pipe -fvisibility=hidden -pthread)
+ 	add_compile_options(
+diff --git a/cmake/Pcsx2Utils.cmake b/cmake/Pcsx2Utils.cmake
+index 4213579..0956606 100644
+--- a/cmake/Pcsx2Utils.cmake
++++ b/cmake/Pcsx2Utils.cmake
+@@ -17,6 +17,10 @@ function(detect_operating_system)
+ 		message(STATUS "Building for Linux.")
+ 	elseif(BSD)
+ 		message(STATUS "Building for *BSD.")
++	elseif(CMAKE_SYSTEM_NAME STREQUAL "PeOS")
++		# PeOS: native ABI, POSIX only through libpeos-compat (docs/pcsx2-port-plan.md).
++		set(PEOS TRUE PARENT_SCOPE)
++		message(STATUS "Building for PeOS.")
+ 	else()
+ 		message(FATAL_ERROR "Unsupported platform.")
+ 	endif()
+diff --git a/cmake/SearchForStuff.cmake b/cmake/SearchForStuff.cmake
+index f3b71b7..ec0efc6 100644
+--- a/cmake/SearchForStuff.cmake
++++ b/cmake/SearchForStuff.cmake
+@@ -37,6 +37,12 @@ if (WIN32)
+ 	add_subdirectory(3rdparty/winwil EXCLUDE_FROM_ALL)
+ 	set(FFMPEG_INCLUDE_DIRS "${CMAKE_SOURCE_DIR}/3rdparty/ffmpeg/include")
+ 	find_package(Vtune)
++elseif(PEOS)
++	# PeOS: no libcurl (HTTPDownloader is a stub: no achievements login, no
++	# downloads), no libpcap (DEV9 networking through sockets only), no
++	# Fontconfig, udev, D-Bus, X11 or Wayland. FFmpeg is opened with dlopen,
++	# which PeOS has not: the bundled headers only, recording is missing.
++	set(FFMPEG_INCLUDE_DIRS "${CMAKE_SOURCE_DIR}/3rdparty/ffmpeg/include")
+ else()
+ 	find_package(CURL REQUIRED)
+ 	find_package(PCAP REQUIRED)
+diff --git a/common/CMakeLists.txt b/common/CMakeLists.txt
+index d1bad44..8bfeda5 100644
+--- a/common/CMakeLists.txt
++++ b/common/CMakeLists.txt
+@@ -157,6 +157,15 @@ elseif(APPLE)
+ 		"-framework Foundation"
+ 		"-framework IOKit"
+ 	)
++elseif(PEOS)
++	# PeOS: the Linux files on libpeos-compat (their __peos__ branches),
++	# PeOSMisc instead of LnxMisc (no /proc, D-Bus, X11), no libcurl.
++	target_sources(common PRIVATE
++		Linux/LnxHostSys.cpp
++		Linux/LnxThreads.cpp
++		PeOS/PeOSMisc.cpp
++		HTTPDownloaderPeOS.cpp
++	)
+ else()
+ 	target_sources(common PRIVATE
+ 		Linux/LnxHostSys.cpp
+@@ -189,7 +198,7 @@ if (USE_GCC AND CMAKE_INTERPROCEDURAL_OPTIMIZATION)
+ 	set_source_files_properties(FastJmp.cpp PROPERTIES COMPILE_FLAGS -fno-lto)
+ endif()
+ 
+-if(NOT WIN32)
++if(NOT WIN32 AND NOT PEOS)
+ 	# libcurl-based HTTPDownloader
+ 	target_sources(common PRIVATE
+ 		HTTPDownloaderCurl.cpp
+diff --git a/pcsx2/CMakeLists.txt b/pcsx2/CMakeLists.txt
+index 4652ff9..faa2838 100644
+--- a/pcsx2/CMakeLists.txt
++++ b/pcsx2/CMakeLists.txt
+@@ -320,6 +320,15 @@ set(pcsx2DEV9Sources
+ 	DEV9/net.cpp
+ 	)
+ 
++if(PEOS)
++	# no PINE server on PeOS (no Unix sockets)
++	list(REMOVE_ITEM pcsx2Sources PINE.cpp)
++	list(APPEND pcsx2Sources PINE_peos.cpp)
++	# no libpcap on PeOS
++	list(REMOVE_ITEM pcsx2DEV9Sources DEV9/pcap_io.cpp)
++	list(APPEND pcsx2DEV9Sources DEV9/pcap_io_peos.cpp)
++endif()
++
+ # DEV9 headers
+ set(pcsx2DEV9Headers
+ 	DEV9/AdapterUtils.h
+@@ -1134,7 +1143,8 @@ endif()
+ 
+ target_sources(PCSX2 PRIVATE ${pcsx2USBSources} ${pcsx2USBHeaders})
+ 
+-if(APPLE OR BSD)
++if(APPLE OR BSD OR PEOS)
++	# PeOS: the Darwin files, as FreeBSD (no optical drives: an empty list)
+ 	if(APPLE)
+ 		target_sources(PCSX2 PRIVATE
+ 			${pcsx2OSXSources})
+@@ -1196,7 +1206,7 @@ if(WIN32)
+ 		dwmapi.lib
+ 		OneCore.lib
+ 	)
+-else()
++elseif(NOT PEOS)
+ 	target_link_libraries(PCSX2_FLAGS INTERFACE
+ 		PCAP::PCAP
+ 	)
+diff --git a/tests/ctest/CMakeLists.txt b/tests/ctest/CMakeLists.txt
+index 2bbbac1..717ee06 100644
+--- a/tests/ctest/CMakeLists.txt
++++ b/tests/ctest/CMakeLists.txt
+@@ -5,6 +5,11 @@ add_custom_command(TARGET unittests POST_BUILD COMMAND ${CMAKE_CTEST_COMMAND} --
+ macro(add_pcsx2_test target)
+ 	add_executable(${target} EXCLUDE_FROM_ALL ${ARGN})
+ 	target_link_libraries(${target} PRIVATE gtest)
++	if(PEOS)
++		# main is in libgtest.a (gmock_main), and only PeOS start code (at
++		# the end of the link, in libpeos-compat) asks for it: ask first
++		target_link_options(${target} PRIVATE "LINKER:-u,main")
++	endif()
+ 	if(APPLE)
+ 		# For some reason this doesn't get pulled in implicitly...
+ 		target_link_libraries(${target} PRIVATE

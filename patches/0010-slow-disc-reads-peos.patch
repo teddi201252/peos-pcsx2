@@ -1,0 +1,33 @@
+--- a/pcsx2/CDVD/FlatFileReader.cpp
++++ b/pcsx2/CDVD/FlatFileReader.cpp
+@@ -2,6 +2,8 @@
+ // SPDX-License-Identifier: GPL-3.0+
+ 
+ #include "FlatFileReader.h"
++#include "common/Timer.h"
++#include "common/Console.h"
+ 
+ #include "common/Assertions.h"
+ #include "common/Console.h"
+@@ -90,12 +92,20 @@
+ 		return static_cast<int>(read_size);
+ 	}
+ 
++	// PeOS: a read of the disc image that takes 50 ms or more is said in the
++	// log, with where and how long (the game stops while it waits: reads of
++	// 2 s from a FAT32 stick, 2026-11-30)
++	const Common::Timer::Value t0 = Common::Timer::GetCurrentValue();
+ 	if (FileSystem::FSeek64(m_file, file_offset, SEEK_SET) != 0)
+ 		return -1;
+ 
+ 	const u32 read_size = static_cast<u32>(std::min<u64>(m_file_size - file_offset, CHUNK_SIZE));
+ 
+-	return (std::fread(dst, read_size, 1, m_file) == 1) ? static_cast<int>(read_size) : 0;
++	const int got = (std::fread(dst, read_size, 1, m_file) == 1) ? static_cast<int>(read_size) : 0;
++	const double ms = Common::Timer::ConvertValueToMilliseconds(Common::Timer::GetCurrentValue() - t0);
++	if (ms >= 50.0)
++		Console.WriteLnFmt("slow disc read: {} bytes at {} MB: {:.0f} ms", read_size, file_offset >> 20, ms);
++	return got;
+ }
+ 
+ void FlatFileReader::Close2()

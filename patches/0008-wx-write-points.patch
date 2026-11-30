@@ -1,0 +1,496 @@
+--- a/pcsx2/CMakeLists.txt
++++ b/pcsx2/CMakeLists.txt
+@@ -53,6 +53,7 @@
+ 
+ # Main pcsx2 source
+ set(pcsx2Sources
++	CodeWX.cpp
+ 	Achievements.cpp
+ 	BuildVersion.cpp
+ 	Cache.cpp
+@@ -140,6 +141,7 @@
+ 
+ # Main pcsx2 header
+ set(pcsx2Headers
++	CodeWX.h
+ 	Achievements.h
+ 	BuildVersion.h
+ 	Cache.h
+--- a/pcsx2/CodeWX.cpp
++++ b/pcsx2/CodeWX.cpp
+@@ -0,0 +1,122 @@
++// SPDX-FileCopyrightText: 2026 PeOS
++// SPDX-License-Identifier: GPL-3.0+
++
++#include "CodeWX.h"
++
++#ifdef __peos__
++
++#include "Memory.h"
++
++#include "common/Assertions.h"
++#include "common/Console.h"
++#include "common/Timer.h"
++#include "fmt/format.h"
++
++#include <atomic>
++#include <cerrno>
++#include <cstring>
++#include <sys/mman.h>
++
++namespace CodeWX
++{
++	static std::atomic<int> s_depth[static_cast<size_t>(Area::Count)];
++	static std::atomic<u64> s_switches;
++	static std::atomic<u64> s_area_switches[static_cast<size_t>(Area::Count) + 1]; // + the GS JIT
++
++	static void Range(Area area, u8** start, size_t* size)
++	{
++		size_t offset = 0, length = 0;
++		switch (area)
++		{
++			case Area::EE: offset = HostMemoryMap::EErecOffset; length = HostMemoryMap::EErecSize; break;
++			case Area::IOP: offset = HostMemoryMap::IOPrecOffset; length = HostMemoryMap::IOPrecSize; break;
++			case Area::VIF0: offset = HostMemoryMap::VIF0recOffset; length = HostMemoryMap::VIF0recSize; break;
++			case Area::VIF1: offset = HostMemoryMap::VIF1recOffset; length = HostMemoryMap::VIF1recSize; break;
++			case Area::VU0: offset = HostMemoryMap::mVU0recOffset; length = HostMemoryMap::mVU0recSize; break;
++			case Area::VU1: offset = HostMemoryMap::mVU1recOffset; length = HostMemoryMap::mVU1recSize; break;
++			case Area::VIFUnpack: offset = HostMemoryMap::VIFUnpackRecOffset; length = HostMemoryMap::VIFUnpackRecSize; break;
++			default: break;
++		}
++		*start = SysMemory::GetCodePtr(offset);
++		*size = length;
++	}
++
++	static void Protect(void* start, size_t size, int prot, const char* what)
++	{
++		const Common::Timer::Value t0 = Common::Timer::GetCurrentValue();
++		const int r = mprotect(start, size, prot);
++		const double ms = Common::Timer::ConvertValueToMilliseconds(Common::Timer::GetCurrentValue() - t0);
++		static std::atomic<u32> s_logged;
++		if (ms >= 5.0 || s_logged.fetch_add(1, std::memory_order_relaxed) < 16)
++			Console.WriteLnFmt("CodeWX: {} {} ({} KB at {}): {:.3f} ms", what, (prot & PROT_EXEC) ? "RX" : "RW", size / 1024,
++				start, ms);
++		if (r == 0)
++			return;
++		// without the "jit" capability nothing can run here: say why, once
++		pxFailRel(fmt::format("CodeWX: {} {}: {} (does the app have the \"jit\" capability?)", what,
++			(prot & PROT_EXEC) ? "executable" : "writable", std::strerror(errno))
++					  .c_str());
++	}
++
++	static const char* Name(Area area)
++	{
++		static constexpr const char* names[] = {"EE", "IOP", "VIF0", "VIF1", "VU0", "VU1", "VIF unpack"};
++		return names[static_cast<size_t>(area)];
++	}
++
++	void Begin(Area area)
++	{
++		if (s_depth[static_cast<size_t>(area)].fetch_add(1, std::memory_order_acq_rel) != 0)
++			return;
++		u8* start;
++		size_t size;
++		Range(area, &start, &size);
++		Protect(start, size, PROT_READ | PROT_WRITE, Name(area));
++		s_switches.fetch_add(1, std::memory_order_relaxed);
++		s_area_switches[static_cast<size_t>(area)].fetch_add(1, std::memory_order_relaxed);
++	}
++
++	void End(Area area)
++	{
++		const int was = s_depth[static_cast<size_t>(area)].fetch_sub(1, std::memory_order_acq_rel);
++		pxAssertRel(was > 0, "CodeWX::End without Begin");
++		if (was != 1)
++			return;
++		u8* start;
++		size_t size;
++		Range(area, &start, &size);
++		Protect(start, size, PROT_READ | PROT_EXEC, Name(area));
++	}
++
++	void Pages(void* start, size_t size, bool writable)
++	{
++		const uptr first = reinterpret_cast<uptr>(start) & ~static_cast<uptr>(4095);
++		const uptr last = (reinterpret_cast<uptr>(start) + size + 4095) & ~static_cast<uptr>(4095);
++		Protect(reinterpret_cast<void*>(first), last - first, writable ? (PROT_READ | PROT_WRITE) : (PROT_READ | PROT_EXEC),
++			"GS JIT");
++		if (writable)
++		{
++			s_switches.fetch_add(1, std::memory_order_relaxed);
++			s_area_switches[static_cast<size_t>(Area::Count)].fetch_add(1, std::memory_order_relaxed);
++		}
++	}
++
++	u64 SwitchCount()
++	{
++		return s_switches.load(std::memory_order_relaxed);
++	}
++
++	std::string SwitchCounts()
++	{
++		std::string out;
++		for (size_t i = 0; i <= static_cast<size_t>(Area::Count); i++)
++		{
++			const u64 n = s_area_switches[i].load(std::memory_order_relaxed);
++			if (n)
++				out += fmt::format("{}{} {}", out.empty() ? "" : ", ", i < static_cast<size_t>(Area::Count) ? Name(static_cast<Area>(i)) : "GS JIT", n);
++		}
++		return out;
++	}
++} // namespace CodeWX
++
++#endif
+--- a/pcsx2/CodeWX.h
++++ b/pcsx2/CodeWX.h
+@@ -0,0 +1,77 @@
++// SPDX-FileCopyrightText: 2026 PeOS
++// SPDX-License-Identifier: GPL-3.0+
++
++// W^X for the recompilers (docs/pcsx2-port-plan.md, question 2). PeOS never
++// lets a page be writable and executable at once, and has no second,
++// writable view of code. So each recompiler's code area is made RW while
++// its recompiler writes there (compiling, linking, clearing blocks) and RX
++// again before the code runs: CodeWX::Scope around every place that
++// writes. An area is written and run by one thread at a time (the EE
++// thread for the EE, IOP, VU0 and VIF0; the VU1 thread for VU1 and VIF1
++// with MTVU), so the other areas keep running while one is written.
++// Elsewhere (Linux, Windows, macOS) the code area is RWX and this is
++// nothing.
++
++#pragma once
++
++#include "common/Pcsx2Defs.h"
++
++#include <cstddef>
++#include <string>
++
++namespace CodeWX
++{
++	enum class Area : u8
++	{
++		EE,
++		IOP,
++		VIF0,
++		VIF1,
++		VU0,
++		VU1,
++		VIFUnpack,
++		Count
++	};
++
++#ifdef __peos__
++	/// The area writable, not executable (nested: the outermost counts).
++	void Begin(Area area);
++	/// The area executable again, not writable.
++	void End(Area area);
++	/// The GS software renderer's JIT: pages of a function being written
++	/// (writable) or written (executable). Other threads run the functions
++	/// around it, so only its own pages change (GSCodeReserve gives each
++	/// function pages of its own).
++	void Pages(void* start, size_t size, bool writable);
++	/// How many times areas were made writable (the cost, phase 7).
++	u64 SwitchCount();
++	/// The same by area, for the log ("EE 12, IOP 3, ...").
++	std::string SwitchCounts();
++#else
++	__fi void Begin(Area) {}
++	__fi void End(Area) {}
++	__fi void Pages(void*, size_t, bool) {}
++	__fi u64 SwitchCount() { return 0; }
++	inline std::string SwitchCounts() { return {}; }
++#endif
++
++	class Scope
++	{
++	public:
++		explicit Scope(Area area)
++			: m_area(area)
++		{
++			Begin(area);
++		}
++		~Scope() { End(m_area); }
++		Scope(const Scope&) = delete;
++		Scope& operator=(const Scope&) = delete;
++
++	private:
++		Area m_area;
++	};
++
++	/// VIF0 or VIF1, VU0 or VU1 by index.
++	__fi constexpr Area VIF(int idx) { return idx ? Area::VIF1 : Area::VIF0; }
++	__fi constexpr Area VU(int idx) { return idx ? Area::VU1 : Area::VU0; }
++} // namespace CodeWX
+--- a/pcsx2/GS/Renderers/Common/GSFunctionMap.cpp
++++ b/pcsx2/GS/Renderers/Common/GSFunctionMap.cpp
+@@ -3,6 +3,7 @@
+ 
+ #include "GS/Renderers/Common/GSFunctionMap.h"
+ #include "Memory.h"
++#include "CodeWX.h"
+ 
+ namespace GSCodeReserve
+ {
+@@ -32,5 +33,11 @@
+ void GSCodeReserve::CommitMemory(size_t size)
+ {
+ 	pxAssert((s_memory_ptr + size) <= s_memory_end);
++#ifdef __peos__
++	// W^X (PeOS): the next function starts on a page of its own, so making
++	// it writable never stops one that other threads are running
++	s_memory_ptr = reinterpret_cast<u8*>((reinterpret_cast<uptr>(s_memory_ptr) + size + 4095) & ~static_cast<uptr>(4095));
++#else
+ 	s_memory_ptr += size;
++#endif
+ }
+--- a/pcsx2/GS/Renderers/Common/GSFunctionMap.h
++++ b/pcsx2/GS/Renderers/Common/GSFunctionMap.h
+@@ -3,6 +3,7 @@
+ 
+ #pragma once
+ 
++#include "CodeWX.h"
+ #include "GS/GSExtra.h"
+ #include "GS/Renderers/SW/GSScanlineEnvironment.h"
+ 
+@@ -183,6 +184,7 @@
+ 			HostSys::BeginCodeWrite();
+ 
+ 			u8* code_ptr = GSCodeReserve::ReserveMemory(MAX_SIZE);
++			CodeWX::Pages(code_ptr, MAX_SIZE, true); // W^X (PeOS): pages no one runs yet
+ 			CG cg(key, code_ptr, MAX_SIZE);
+ 			cg.Generate();
+ 			pxAssert(cg.GetSize() < MAX_SIZE);
+@@ -197,6 +199,7 @@
+ 			GSCodeReserve::CommitMemory(size);
+ 
+ 			HostSys::EndCodeWrite();
++			CodeWX::Pages(code_ptr, size, false);
+ 			HostSys::FlushInstructionCache(code_ptr, static_cast<u32>(size));
+ 
+ 			ret = (VALUE)cg.GetCode();
+--- a/pcsx2/Memory.cpp
++++ b/pcsx2/Memory.cpp
+@@ -110,10 +110,9 @@
+ 	}
+ 
+ #ifdef __peos__
+-	// PeOS is W^X: never writable and executable at once. The code area is
+-	// only RW for now; the recompilers' write points (RW while writing, RX
+-	// before running, docs/pcsx2-port-plan.md question 2) come later, so the
+-	// recompilers cannot run yet (the interpreters can).
++	// PeOS is W^X: never writable and executable at once. The code area
++	// starts RW; each recompiler's part becomes RX once its code is written,
++	// and RW again only while its recompiler writes there (CodeWX.h).
+ 	const PageProtectionMode code_memory_mode = PageAccess_ReadWrite();
+ #else
+ 	const PageProtectionMode code_memory_mode = PageAccess_Any();
+--- a/pcsx2/x86/Vif_Dynarec.cpp
++++ b/pcsx2/x86/Vif_Dynarec.cpp
+@@ -1,6 +1,7 @@
+ // SPDX-FileCopyrightText: 2002-2026 PCSX2 Dev Team
+ // SPDX-License-Identifier: GPL-3.0+
+ 
++#include "CodeWX.h"
+ #include "Vif_UnpackSSE.h"
+ #include "MTVU.h"
+ #include "common/Perf.h"
+@@ -422,6 +423,8 @@
+ 
+ _vifT __fi nVifBlock* dVifCompile(nVifBlock& block, bool isFill)
+ {
++	// W^X (PeOS): this VIF's area writable while this writes, executable after
++	CodeWX::Scope code_write(CodeWX::VIF(idx));
+ 	nVifStruct& v = nVif[idx];
+ 
+ 	// Check size before the compilation
+--- a/pcsx2/x86/Vif_UnpackSSE.cpp
++++ b/pcsx2/x86/Vif_UnpackSSE.cpp
+@@ -1,6 +1,7 @@
+ // SPDX-FileCopyrightText: 2002-2026 PCSX2 Dev Team
+ // SPDX-License-Identifier: GPL-3.0+
+ 
++#include "CodeWX.h"
+ #include "Vif_UnpackSSE.h"
+ #include "common/Perf.h"
+ 
+@@ -363,6 +364,8 @@
+ 
+ void VifUnpackSSE_Init()
+ {
++	// W^X (PeOS): the VIFUnpack area writable while this writes, executable after
++	CodeWX::Scope code_write(CodeWX::Area::VIFUnpack);
+ 	DevCon.WriteLn("Generating SSE-optimized unpacking functions for VIF interpreters...");
+ 
+ 	xSetTextPtr(nullptr);
+--- a/pcsx2/x86/iR3000A.cpp
++++ b/pcsx2/x86/iR3000A.cpp
+@@ -2,6 +2,7 @@
+ // SPDX-License-Identifier: GPL-3.0+
+ 
+ #include "iR3000A.h"
++#include "CodeWX.h"
+ #include "Host.h"
+ #include "R3000A.h"
+ #include "BaseblockEx.h"
+@@ -956,6 +957,8 @@
+ 
+ void recResetIOP()
+ {
++	// W^X (PeOS): the IOP area writable while this writes, executable after
++	CodeWX::Scope code_write(CodeWX::Area::IOP);
+ 	DevCon.WriteLn("iR3000A Recompiler reset.");
+ 
+ 	if (CHECK_EXTRAMEM != extraRam)
+@@ -1089,6 +1092,10 @@
+ 	if (pblock->GetFnptr() == (uptr)iopJITCompile)
+ 		return 4;
+ 
++	// W^X (PeOS): the IOP area writable while a block is taken out; only
++	// here, where there is one (recClearIOP comes by at every write)
++	CodeWX::Scope code_write(CodeWX::Area::IOP);
++
+ 	pc = HWADDR(pc);
+ 
+ 	u32 lowerextent = pc, upperextent = pc + 4;
+@@ -1615,6 +1622,8 @@
+ 
+ static void iopRecRecompile(const u32 startpc)
+ {
++	// W^X (PeOS): the IOP area writable while this writes, executable after
++	CodeWX::Scope code_write(CodeWX::Area::IOP);
+ 	u32 i;
+ 	u32 link_next_block = 0;
+ 
+--- a/pcsx2/x86/ix86-32/iR5900.cpp
++++ b/pcsx2/x86/ix86-32/iR5900.cpp
+@@ -2,6 +2,7 @@
+ // SPDX-License-Identifier: GPL-3.0+
+ 
+ #include "Common.h"
++#include "CodeWX.h"
+ #include "CDVD/CDVD.h"
+ #include "DebugTools/Breakpoints.h"
+ #include "Elfheader.h"
+@@ -641,6 +642,8 @@
+ ////////////////////////////////////////////////////
+ static void recResetRaw()
+ {
++	// W^X (PeOS): the EE area writable while this writes, executable after
++	CodeWX::Scope code_write(CodeWX::Area::EE);
+ 	Console.WriteLn(Color_StrongBlack, "EE/iR5900 Recompiler Reset");
+ 
+ 	if (CHECK_EXTRAMEM != extraRam)
+@@ -816,6 +819,11 @@
+ 	if (blockidx == -1)
+ 		return;
+ 
++	// W^X (PeOS): the EE area writable while blocks are taken out (their links
++	// are written back); only here: every write of the PS2's memory comes by
++	// (a scope at the top made 150,000 switches a second)
++	CodeWX::Scope code_write(CodeWX::Area::EE);
++
+ 	u32 lowerextent = static_cast<u32>(-1), upperextent = 0, ceiling = static_cast<u32>(-1);
+ 
+ 	BASEBLOCKEX* pexblock = recBlocks[blockidx + 1];
+@@ -914,6 +922,7 @@
+ 
+ u8* recBeginThunk()
+ {
++	CodeWX::Begin(CodeWX::Area::EE); // W^X (PeOS): until recEndThunk
+ 	// if recPtr reached the mem limit reset whole mem
+ 	if (recPtr >= recPtrEnd)
+ 		eeRecNeedsReset = true;
+@@ -929,6 +938,7 @@
+ u8* recEndThunk()
+ {
+ 	u8* block_end = x86Ptr;
++	CodeWX::End(CodeWX::Area::EE);
+ 
+ 	pxAssert(block_end < SysMemory::GetEERecEnd());
+ 	recPtr = block_end;
+@@ -2051,7 +2061,16 @@
+ 	const bool contains_thread_stack = ((startpc >> 12) == 0x81) || ((startpc >> 12) == 0x80001);
+ 
+ 	// note: blocks are guaranteed to reside within the confines of a single page.
++#ifdef __peos__
++	// PeOS: no write protection of the PS2's RAM (that needs the page
++	// faults, question 9): every block in RAM checks its code when it starts
++	// (manual protection), never counted, so never re-protected.
++	const vtlb_ProtectionMode PageType = (mmap_GetRamPageInfo(inpage_ptr) == ProtMode_NotRequired) ? ProtMode_NotRequired : ProtMode_Manual;
++	constexpr bool counted_blocks = false;
++#else
+ 	const vtlb_ProtectionMode PageType = contains_thread_stack ? ProtMode_Manual : mmap_GetRamPageInfo(inpage_ptr);
++	constexpr bool counted_blocks = true;
++#endif
+ 
+ 	switch (PageType)
+ 	{
+@@ -2089,7 +2108,7 @@
+ 
+ 			// (ideally, perhaps, manual_counter should be reset to 0 every few minutes?)
+ 
+-			if (!contains_thread_stack && manual_counter[inpage_ptr >> 12] <= 3)
++			if (counted_blocks && !contains_thread_stack && manual_counter[inpage_ptr >> 12] <= 3)
+ 			{
+ 				// Counted blocks add a weighted (by block size) value into manual_page each time they're
+ 				// run.  If the block gets run a lot, it resets and re-protects itself in the hope
+@@ -2196,6 +2215,8 @@
+ 
+ static void recRecompile(const u32 startpc)
+ {
++	// W^X (PeOS): the EE area writable while this writes, executable after
++	CodeWX::Scope code_write(CodeWX::Area::EE);
+ 	u32 i = 0;
+ 	u32 willbranch3 = 0;
+ 
+--- a/pcsx2/x86/microVU.cpp
++++ b/pcsx2/x86/microVU.cpp
+@@ -1,6 +1,7 @@
+ // SPDX-FileCopyrightText: 2002-2026 PCSX2 Dev Team
+ // SPDX-License-Identifier: GPL-3.0+
+ 
++#include "CodeWX.h"
+ #include "microVU.h"
+ 
+ #include "common/AlignedMalloc.h"
+@@ -42,6 +43,10 @@
+ 		VU0.VI[REG_VPU_STAT].UL &= ~0x100;
+ 	}
+ 
++	// W^X (PeOS): this VU's area writable while this writes, executable after
++	// (after the VU1 program above has run: it runs from this area)
++	CodeWX::Scope code_write(CodeWX::VU(mVU.index));
++
+ 	xSetTextPtr(mVU.textPtr());
+ 	xSetPtr(mVU.cache);
+ 	mVUdispatcherAB(mVU);
+--- a/pcsx2/x86/microVU.h
++++ b/pcsx2/x86/microVU.h
+@@ -133,7 +133,15 @@
+ 	}
+ 
+ 	__fi u32 compareState(microRegInfo* lhs, microRegInfo* rhs) const {
++#ifdef __peos__
++		// W^X (PeOS): the block search runs inside a compile too (condBranch,
++		// mVUblockFetch), with this VU's code area writable and so not
++		// executable: the generated compare there faulted. The same test as
++		// it (the first 0x60 bytes equal: 0), in C.
++		return std::memcmp(lhs, rhs, 0x60) != 0;
++#else
+ 		return reinterpret_cast<u32(*)(void*, void*)>(compareStateF)(lhs, rhs);
++#endif
+ 	}
+ };
+ 
+--- a/pcsx2/x86/microVU_Compile.inl
++++ b/pcsx2/x86/microVU_Compile.inl
+@@ -691,6 +691,8 @@
+ 
+ void* mVUcompile(microVU& mVU, u32 startPC, uptr pState)
+ {
++	// W^X (PeOS): this VU's area writable while this writes, executable after
++	CodeWX::Scope code_write(CodeWX::VU(mVU.index));
+ 	microFlagCycles mFC;
+ 	u8* thisPtr = x86Ptr;
+ 	const u32 endCount = (((microRegInfo*)pState)->blockType) ? 1 : (mVU.microMemSize / 8);

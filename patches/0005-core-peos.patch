@@ -1,0 +1,147 @@
+diff --git a/pcsx2/DEV9/AdapterUtils.cpp b/pcsx2/DEV9/AdapterUtils.cpp
+index 9478c33..12ec69a 100644
+--- a/pcsx2/DEV9/AdapterUtils.cpp
++++ b/pcsx2/DEV9/AdapterUtils.cpp
+@@ -298,7 +298,7 @@ std::optional<MAC_Address> AdapterUtils::GetAdapterMAC(const Adapter* adapter)
+ 		return macAddr;
+ 	}
+ 	Console.Error("DEV9: Failed to get MAC address for adapter using AF_LINK");
+-#else
++#elif defined(SIOCGIFHWADDR) || defined(SIOCGENADDR)
+ 	const int sd = socket(AF_INET, SOCK_DGRAM, IPPROTO_IP);
+ 	if (sd < 0)
+ 	{
+@@ -518,7 +518,7 @@ std::vector<IP_Address> AdapterUtils::GetGateways(const Adapter* adapter)
+ 	return collection;
+ }
+ #else
+-std::vector<IP_Address> AdapterUtils::GetGateways(Adapter* adapter)
++std::vector<IP_Address> AdapterUtils::GetGateways(const Adapter* adapter)
+ {
+ 	Console.Error("DEV9: Unsupported OS, can't find Gateway");
+ 	return {};
+diff --git a/pcsx2/DEV9/DEV9.cpp b/pcsx2/DEV9/DEV9.cpp
+index 729ee5f..b036036 100644
+--- a/pcsx2/DEV9/DEV9.cpp
++++ b/pcsx2/DEV9/DEV9.cpp
+@@ -13,7 +13,9 @@
+ #else
+ #include <sys/types.h>
+ #include <sys/mman.h>
++#ifndef __peos__
+ #include <err.h>
++#endif
+ #include <unistd.h>
+ #endif
+ 
+diff --git a/pcsx2/DEV9/pcap_io.h b/pcsx2/DEV9/pcap_io.h
+index ce33e65..e2c4756 100644
+--- a/pcsx2/DEV9/pcap_io.h
++++ b/pcsx2/DEV9/pcap_io.h
+@@ -2,7 +2,12 @@
+ // SPDX-License-Identifier: GPL-3.0+
+ 
+ #pragma once
++#ifdef __peos__
++// PeOS: no libpcap (pcap_io_peos.cpp); DEV9 networks through sockets.
++typedef struct pcap pcap_t;
++#else
+ #include "pcap.h"
++#endif
+ #include "net.h"
+ #include "PacketReader/MAC_Address.h"
+ 
+diff --git a/pcsx2/DEV9/pcap_io_peos.cpp b/pcsx2/DEV9/pcap_io_peos.cpp
+new file mode 100644
+index 0000000..13ab9b6
+--- /dev/null
++++ b/pcsx2/DEV9/pcap_io_peos.cpp
+@@ -0,0 +1,51 @@
++// SPDX-FileCopyrightText: 2002-2026 PCSX2 Dev Team
++// SPDX-License-Identifier: GPL-3.0+
++
++// PeOS: no libpcap. The PCAP adapters are never available (the settings
++// list none); DEV9 networks through the sockets adapter (sockets.cpp).
++
++#include "pcap_io.h"
++#include "DEV9.h"
++
++PCAPAdapter::PCAPAdapter()
++	: NetAdapter()
++{
++	if (EmuConfig.DEV9.EthEnable)
++		Console.Error("DEV9: PCAP is not available on PeOS, use the Sockets adapter");
++}
++
++bool PCAPAdapter::blocks()
++{
++	return false;
++}
++
++bool PCAPAdapter::isInitialised()
++{
++	return false;
++}
++
++bool PCAPAdapter::recv(NetPacket* pkt)
++{
++	return false;
++}
++
++bool PCAPAdapter::send(NetPacket* pkt)
++{
++	return false;
++}
++
++void PCAPAdapter::reloadSettings()
++{
++}
++
++PCAPAdapter::~PCAPAdapter() = default;
++
++std::vector<AdapterEntry> PCAPAdapter::GetAdapters()
++{
++	return {};
++}
++
++AdapterOptions PCAPAdapter::GetAdapterOptions()
++{
++	return AdapterOptions::None;
++}
+diff --git a/pcsx2/PINE_peos.cpp b/pcsx2/PINE_peos.cpp
+new file mode 100644
+index 0000000..a4ba17f
+--- /dev/null
++++ b/pcsx2/PINE_peos.cpp
+@@ -0,0 +1,31 @@
++// SPDX-FileCopyrightText: 2002-2026 PCSX2 Dev Team
++// SPDX-License-Identifier: GPL-3.0+
++
++// PeOS: no PINE server yet (PINE listens on a Unix socket, which PeOS has
++// not): it never starts, and says so.
++
++#include "PINE.h"
++#include "common/Console.h"
++
++static int s_slot = PINE_DEFAULT_SLOT;
++
++bool PINEServer::IsInitialized()
++{
++	return false;
++}
++
++int PINEServer::GetSlot()
++{
++	return s_slot;
++}
++
++bool PINEServer::Initialize(int slot)
++{
++	s_slot = slot;
++	Console.Warning("PINE: not available on PeOS");
++	return false;
++}
++
++void PINEServer::Deinitialize()
++{
++}

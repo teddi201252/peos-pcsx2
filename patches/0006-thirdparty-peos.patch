@@ -1,0 +1,132 @@
+diff --git a/3rdparty/discord-rpc/CMakeLists.txt b/3rdparty/discord-rpc/CMakeLists.txt
+index 607b60c..ecf751f 100644
+--- a/3rdparty/discord-rpc/CMakeLists.txt
++++ b/3rdparty/discord-rpc/CMakeLists.txt
+@@ -29,6 +29,10 @@ elseif(APPLE)
+ 		src/connection_unix.cpp
+ 		src/discord_register_osx.m
+ 	)
++elseif(CMAKE_SYSTEM_NAME STREQUAL "PeOS")
++	target_sources(discord-rpc PRIVATE
++		src/connection_peos.cpp
++	)
+ elseif(UNIX)
+ 	target_sources(discord-rpc PRIVATE
+ 		src/connection_unix.cpp
+diff --git a/3rdparty/discord-rpc/src/connection_peos.cpp b/3rdparty/discord-rpc/src/connection_peos.cpp
+new file mode 100644
+index 0000000..fd865e9
+--- /dev/null
++++ b/3rdparty/discord-rpc/src/connection_peos.cpp
+@@ -0,0 +1,54 @@
++// PeOS: no Discord client to talk to (no Unix sockets either): the
++// connection never opens, so rich presence stays quiet. Registering the
++// application does nothing.
++#include "connection.h"
++#include "discord_register.h"
++
++#include <peos/peos.h>
++
++int GetProcessId()
++{
++    return (int)peos_getpid();
++}
++
++static BaseConnection Connection;
++
++BaseConnection* BaseConnection::Create()
++{
++    return &Connection;
++}
++
++void BaseConnection::Destroy(BaseConnection*& c)
++{
++    c->Close();
++    c = nullptr;
++}
++
++bool BaseConnection::Open()
++{
++    return false;
++}
++
++bool BaseConnection::Close()
++{
++    isOpen = false;
++    return true;
++}
++
++bool BaseConnection::Write(const void*, size_t)
++{
++    return false;
++}
++
++bool BaseConnection::Read(void*, size_t)
++{
++    return false;
++}
++
++extern "C" DISCORD_EXPORT void Discord_Register(const char*, const char*)
++{
++}
++
++extern "C" DISCORD_EXPORT void Discord_RegisterSteamGame(const char*, const char*)
++{
++}
+diff --git a/3rdparty/glad/CMakeLists.txt b/3rdparty/glad/CMakeLists.txt
+index ad1b997..5c0298e 100644
+--- a/3rdparty/glad/CMakeLists.txt
++++ b/3rdparty/glad/CMakeLists.txt
+@@ -12,7 +12,8 @@ if(WIN32)
+ 		include/glad/wgl.h
+ 		src/wgl.c
+ 	)
+-else()
++elseif(NOT CMAKE_SYSTEM_NAME STREQUAL "PeOS")
++	# PeOS: no EGL (the GL context comes from peos_gl, the host, phase 4)
+ 	target_sources(glad PRIVATE
+ 		include/EGL/eglplatform.h
+ 		include/glad/egl.h
+diff --git a/3rdparty/googletest/CMakeLists.txt b/3rdparty/googletest/CMakeLists.txt
+index ab63862..3832621 100644
+--- a/3rdparty/googletest/CMakeLists.txt
++++ b/3rdparty/googletest/CMakeLists.txt
+@@ -14,6 +14,9 @@ target_include_directories(gtest PRIVATE
+ 	googlemock
+ )
+ target_link_libraries(gtest Threads::Threads)
++if(CMAKE_SYSTEM_NAME STREQUAL "PeOS")
++	target_compile_definitions(gtest PUBLIC GTEST_HAS_POSIX_RE=0)
++endif()
+ set_property(TARGET gtest PROPERTY CXX_STANDARD 17)
+ set_property(TARGET gtest PROPERTY CXX_STANDARD_REQUIRED ON)
+ 
+diff --git a/3rdparty/zydis/CMakeLists.txt b/3rdparty/zydis/CMakeLists.txt
+index 64160cd..040fc7b 100644
+--- a/3rdparty/zydis/CMakeLists.txt
++++ b/3rdparty/zydis/CMakeLists.txt
+@@ -7,8 +7,8 @@ add_library(zydis
+ 	dependencies/zycore/src/String.c
+ 	dependencies/zycore/src/Vector.c
+ 	dependencies/zycore/src/Zycore.c
+-	dependencies/zycore/src/API/Memory.c
+-	dependencies/zycore/src/API/Process.c
++	$<$<NOT:$<STREQUAL:${CMAKE_SYSTEM_NAME},PeOS>>:dependencies/zycore/src/API/Memory.c>
++	$<$<NOT:$<STREQUAL:${CMAKE_SYSTEM_NAME},PeOS>>:dependencies/zycore/src/API/Process.c>
+ 	dependencies/zycore/src/API/Synchronization.c
+ 	dependencies/zycore/src/API/Terminal.c
+ 	dependencies/zycore/src/API/Thread.c
+diff --git a/3rdparty/zydis/dependencies/zycore/include/Zycore/Defines.h b/3rdparty/zydis/dependencies/zycore/include/Zycore/Defines.h
+index 847700b..501011c 100644
+--- a/3rdparty/zydis/dependencies/zycore/include/Zycore/Defines.h
++++ b/3rdparty/zydis/dependencies/zycore/include/Zycore/Defines.h
+@@ -110,6 +110,9 @@
+ #elif defined(__HAIKU__)
+ #   define ZYAN_HAIKU
+ #   define ZYAN_POSIX
++#elif defined(__peos__)
++#   define ZYAN_PEOS
++#   define ZYAN_POSIX
+ #elif defined(__unix) || defined(__unix__)
+ #   define ZYAN_UNIX
+ #   define ZYAN_POSIX

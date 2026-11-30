@@ -1,0 +1,22 @@
+diff --git a/pcsx2/Memory.cpp b/pcsx2/Memory.cpp
+index 758ddbc..e90932a 100644
+--- a/pcsx2/Memory.cpp
++++ b/pcsx2/Memory.cpp
+@@ -109,7 +109,16 @@ bool SysMemory::AllocateMemoryMap()
+ 		return false;
+ 	}
+ 
+-	if ((s_code_memory = s_memory_mapping_area->Map(nullptr, 0, s_memory_mapping_area->OffsetPointer(HostMemoryMap::MainSize), HostMemoryMap::CodeSize, PageAccess_Any())) == nullptr)
++#ifdef __peos__
++	// PeOS is W^X: never writable and executable at once. The code area is
++	// only RW for now; the recompilers' write points (RW while writing, RX
++	// before running, docs/pcsx2-port-plan.md question 2) come later, so the
++	// recompilers cannot run yet (the interpreters can).
++	const PageProtectionMode code_memory_mode = PageAccess_ReadWrite();
++#else
++	const PageProtectionMode code_memory_mode = PageAccess_Any();
++#endif
++	if ((s_code_memory = s_memory_mapping_area->Map(nullptr, 0, s_memory_mapping_area->OffsetPointer(HostMemoryMap::MainSize), HostMemoryMap::CodeSize, code_memory_mode)) == nullptr)
+ 	{
+ 		Host::ReportErrorAsync("Error", "Failed to allocate code memory.");
+ 		ReleaseMemoryMap();

@@ -79,6 +79,7 @@ namespace PeOSHost
 {
 	// ---- Starlight (every SLUI call under s_slui_mutex) ----
 	static std::recursive_mutex s_slui_mutex; // recursive: a log line (it takes it) from under it
+	static Host::FileSelectorCallback s_file_asked; // the answer Big Picture waits for (SLUI_EVENT_GRANTED), under s_slui_mutex
 	static u32 s_body_w, s_body_h;   // the window's body
 	static u32 s_surf_w, s_surf_h;   // the pixels asked for (a little larger)
 	static bool s_pixels_ready;
@@ -482,6 +483,7 @@ static bool InitializeConfig()
 
 static std::atomic<u32> s_wheel_events; // the self-test's wheel step
 static std::atomic<u32> s_pasted_chars; // the self-test's paste step
+static std::atomic<u32> s_right_presses; // the self-test's folder step
 
 static void Pointer(const slui_event_t& ev)
 {
@@ -492,6 +494,8 @@ static void Pointer(const slui_event_t& ev)
 	const s32 wheel = ev.id == SLUI_POINTER_WHEEL ? ev.wheel : 0;
 	if (wheel != 0)
 		s_wheel_events.fetch_add(1, std::memory_order_relaxed);
+	if (changed & held & 2u)
+		s_right_presses.fetch_add(1, std::memory_order_relaxed);
 	Host::RunOnCPUThread([x, y, held, changed, wheel]() {
 		InputManager::UpdatePointerAbsolutePosition(0, x, y);
 		// SLUI's bits are left, right, middle: PCSX2's buttons too
@@ -605,6 +609,22 @@ static void HandleEventLocked(const slui_event_t& ev, std::vector<std::function<
 						Host::RunOnCPUThread(&VMManager::IdlePollUpdate);
 					KeepPresenting(1500);
 				});
+			}
+			break;
+
+		case SLUI_EVENT_GRANTED:
+			// The folder or file the user chose in Starlight's window (empty:
+			// none). From now on PCSX2 may read it, today and the next times.
+			if (s_file_asked)
+			{
+				after.push_back([callback = std::move(s_file_asked), path = std::string(ev.text ? ev.text : "", ev.text ? ev.text_len : 0)]() {
+					// Big Picture's callbacks touch its lists: on its thread
+					Host::RunOnCPUThread([callback, path]() {
+						MTGS::RunOnGSThread([callback, path]() { callback(path); });
+					});
+					KeepPresenting(1500);
+				});
+				s_file_asked = nullptr;
 			}
 			break;
 
@@ -732,6 +752,11 @@ static void SaveWindow(const char* name)
 		HOSTLOG("selftest: {} not saved", path);
 }
 
+// make test-pcsx2-app: a folder PCSX2 cannot read until the user gives it, and one beside it
+static constexpr const char* TEST_FOLDER = "/home/giochi ps2";
+static constexpr const char* TEST_BESIDE = "/home/foto";
+static std::atomic<u32> s_folder_answer{0}; // 1 right, 2 wrong
+
 class SelfTest
 {
 public:
@@ -837,7 +862,41 @@ public:
 				Next(now);
 				return 250;
 
-			case 5: // idle: KeepPresenting runs out, then 3 s with nothing
+			case 5: // the test presses the right button (Big Picture has nothing on it): the user's gesture
+				if (m_right == 0)
+				{
+					m_right = s_right_presses.load() + 1;
+					HOSTLOG("selftest: folder now ({} before: {})", TEST_FOLDER,
+						FileSystem::DirectoryExists(TEST_FOLDER) ? "seen" : "not seen");
+					m_folder_ok = !FileSystem::DirectoryExists(TEST_FOLDER);
+				}
+				if (s_right_presses.load() < m_right)
+					return Timeout(now, 30000, "no right button came") == 250 ? 50 : SLUI_WAIT_FOREVER;
+				// as the game list's "Add Search Directory" does, on Big Picture's thread
+				Host::RunOnCPUThread([]() {
+					MTGS::RunOnGSThread([]() {
+						ImGuiFullscreen::OpenFileSelector("Add Search Directory", true, [](const std::string& dir) {
+							FileSystem::FindResultsArray found;
+							if (!dir.empty())
+								FileSystem::FindFiles(dir.c_str(), "*.iso", FILESYSTEM_FIND_FILES, &found);
+							HOSTLOG("selftest: folder: given \"{}\", {} disc images", dir, found.size());
+							s_folder_answer.store(dir == TEST_FOLDER && found.size() == 1 && !FileSystem::DirectoryExists(TEST_BESIDE) ? 1 : 2);
+						});
+					});
+				});
+				KeepPresenting(1000);
+				Next(now);
+				return 250;
+
+			case 6: // the folder chosen in Starlight's window: its games seen, not the folder beside it
+				if (s_folder_answer.load() == 0)
+					return Timeout(now, 60000, "no answer about the folder");
+				m_folder_ok = m_folder_ok && s_folder_answer.load() == 1;
+				HOSTLOG("selftest: the folder the user gave: {}", m_folder_ok ? "that one and no other" : "NOT right");
+				Next(now);
+				return 250;
+
+			case 7: // idle: KeepPresenting runs out, then 3 s with nothing
 				if (now - m_since < 3'000'000'000ull)
 					return 250;
 				m_frames = s_frames_shown.load();
@@ -847,7 +906,7 @@ public:
 				Next(now);
 				return 3000;
 
-			case 6:
+			case 8:
 			{
 				if (now - m_since < 3'000'000'000ull)
 					return 100;
@@ -857,7 +916,7 @@ public:
 				const bool idle_ok = frames == 0 && cpu == 0 && main == 0;
 				HOSTLOG("selftest: idle 3 s: {} frames, {} CPU thread wakes, {} event wakes: {}", frames, cpu, main,
 					idle_ok ? "quiet" : "NOT quiet");
-				HOSTLOG("selftest: {}", (m_menu_ok && m_roots_ok && m_pad_ok && m_scrolled && m_pasted && idle_ok) ? "PASS" : "FAIL");
+				HOSTLOG("selftest: {}", (m_menu_ok && m_roots_ok && m_pad_ok && m_scrolled && m_pasted && m_folder_ok && idle_ok) ? "PASS" : "FAIL");
 				Host::RequestExitApplication(false);
 				m_stage = 99;
 				return SLUI_WAIT_FOREVER;
@@ -899,6 +958,8 @@ private:
 	bool m_roots_ok = false;
 	bool m_pad_ok = false;
 	bool m_pasted = false;
+	u32 m_right = 0;
+	bool m_folder_ok = false;
 	u32 m_frames = 0, m_cpu = 0, m_main = 0;
 };
 
@@ -1634,13 +1695,39 @@ bool Host::InNoGUIMode()
 
 bool Host::ShouldPreferHostFileSelector()
 {
-	return false; // Big Picture's own
+	// Starlight's window: it shows the whole disk, which PCSX2 does not see,
+	// and what the user chooses there is what PCSX2 gets (paths= in app.ini
+	// has only the sticks, /games and its own settings).
+	return true;
 }
 
 void Host::OpenHostFileSelectorAsync(std::string_view title, bool select_directory, FileSelectorCallback callback,
 	FileSelectorFilters filters, std::string_view initial_directory)
 {
-	callback(std::string());
+	std::string exts; // "*.iso" as ".iso", space apart
+	for (const std::string& f : filters)
+	{
+		const size_t dot = f.find('.');
+		if (dot == std::string::npos || f.find('*', dot) != std::string::npos)
+		{
+			exts.clear(); // every file
+			break;
+		}
+		exts += (exts.empty() ? "" : " ") + f.substr(dot);
+	}
+	const std::string start(initial_directory);
+	FileSelectorCallback before;
+	{
+		std::lock_guard lock(s_slui_mutex);
+		before = std::move(s_file_asked); // one question at a time: the older one ends with nothing
+		s_file_asked = std::move(callback);
+		if (select_directory)
+			slui_ask_folder(PEOS_PATH_READ, start.c_str());
+		else
+			slui_ask_file(PEOS_PATH_READ, exts.empty() ? nullptr : exts.c_str(), start.c_str());
+	}
+	if (before)
+		before(std::string());
 }
 
 int Host::LocaleSensitiveCompare(std::string_view lhs, std::string_view rhs)

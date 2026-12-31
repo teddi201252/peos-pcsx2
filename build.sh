@@ -138,6 +138,7 @@ app() {   # the bundle: the host, PCSX2's resources (fonts, shaders, the game da
     cp "$HERE/bundle/app.ini" "$app/app.ini"
     cp -R "$W/$SRC/bin/resources/." "$app/resources/"
     cp -R "$HERE/bundle/resources/." "$app/resources/"
+    cp "$W/$SRC/COPYING.GPLv3" "$app/LICENSE"
     game_patches "$app/resources/patches.zip"
     echo "pcsx2: $app ($(du -sh "$app" | cut -f1), app.bin $(du -h "$app/app.bin" | cut -f1))"
 }

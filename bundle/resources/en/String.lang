@@ -13,3 +13,6 @@ nogpu.title=No OpenGL
 nogpu.1=PCSX2 draws with the graphics card: on this computer OpenGL did not open (the reason is in the log).
 
 noconfig.title=PCSX2 cannot find its files (the reason is in the log)
+
+store.summary=The PlayStation 2 emulator, with your own BIOS and games.
+store.description=PCSX2 2.8.2 on PeOS. You need the BIOS of a PlayStation 2 you own and copies of your own games: they are not here and the app does not download them. Put them on a USB stick. It needs a graphics card with OpenGL.\nThe source of this app (GPL-3.0) is at github.com/teddi201252/peos-pcsx2. Not affiliated with Sony Interactive Entertainment.
